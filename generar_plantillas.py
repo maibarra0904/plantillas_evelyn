@@ -144,6 +144,7 @@ def parse_date(val, datemode, bank_name, expected_month=None):
     
     # Try parsing formats. Prioritize format matching the expected reference month
     parsed_dt = None
+    matched_fmt = None
     formats = ['%d/%m/%Y', '%m/%d/%Y', '%Y-%m-%d', '%d-%m-%Y', '%Y/%m/%d']
     if expected_month is not None:
         for fmt in formats:
@@ -151,6 +152,7 @@ def parse_date(val, datemode, bank_name, expected_month=None):
                 dt = datetime.strptime(val_str, fmt)
                 if dt.month == expected_month:
                     parsed_dt = dt
+                    matched_fmt = fmt
                     break
             except ValueError:
                 continue
@@ -160,6 +162,7 @@ def parse_date(val, datemode, bank_name, expected_month=None):
         for fmt in formats:
             try:
                 parsed_dt = datetime.strptime(val_str, fmt)
+                matched_fmt = fmt
                 break
             except ValueError:
                 continue
@@ -168,7 +171,12 @@ def parse_date(val, datemode, bank_name, expected_month=None):
         return None
         
     # If month doesn't match expected_month and day is <= 12, swap them
-    if expected_month is not None and parsed_dt.month != expected_month:
+    # (Skip swapping for unambiguous ISO year-first formats YYYY-MM-DD / YYYY/MM/DD)
+    if (
+        expected_month is not None
+        and parsed_dt.month != expected_month
+        and matched_fmt not in ('%Y-%m-%d', '%Y/%m/%d')
+    ):
         try:
             if parsed_dt.day <= 12:
                 swapped = datetime(parsed_dt.year, parsed_dt.day, parsed_dt.month)
@@ -349,19 +357,78 @@ def process_guayaquil(src_sheet, datemode):
 
     # Dynamic header search
     header_row_idx = 13
+    col_transaccion = 1
+    col_contable = 2
     for r in range(min(20, src_sheet.nrows)):
-        row_str = [str(x).lower() for x in src_sheet.row_values(r)]
+        row_str = [str(x).strip().lower() for x in src_sheet.row_values(r)]
         if any('fecha de transacción' in x or 'fecha de transaccion' in x for x in row_str):
             header_row_idx = r
+            for idx, col_name in enumerate(row_str):
+                if 'fecha de transacción' in col_name or 'fecha de transaccion' in col_name:
+                    col_transaccion = idx
+                elif 'fecha contable' in col_name:
+                    col_contable = idx
             break
-    
-    rows = []
-    seq = 1.0
+
+    # Collect valid data rows first to evaluate date column consistency
+    data_rows = []
     for r in range(header_row_idx + 1, src_sheet.nrows):
         row_vals = src_sheet.row_values(r)
         if len(row_vals) < 14 or not str(row_vals[0]).strip():
             continue
-            
+        data_rows.append(row_vals)
+
+    expected_month = EXPECTED_MONTH
+    if expected_month is None:
+        expected_month = detect_reference_month(SOURCE_DIR)
+
+    # Default to 'Fecha contable'; verify against expected_month and fall back
+    # to 'Fecha de transacción' if 'Fecha contable' does not match 100% of rows.
+    contable_dates = [
+        parse_date(rv[col_contable], datemode, 'guayaquil', expected_month=expected_month)
+        for rv in data_rows
+    ]
+    trans_dates = [
+        parse_date(rv[col_transaccion], datemode, 'guayaquil', expected_month=expected_month)
+        for rv in data_rows
+    ]
+
+    if not data_rows or expected_month is None:
+        selected_dates = contable_dates
+    else:
+        contable_all_match = all(dt is not None and dt.month == expected_month for dt in contable_dates)
+        trans_all_match = all(dt is not None and dt.month == expected_month for dt in trans_dates)
+
+        if contable_all_match:
+            selected_dates = contable_dates
+            print(f"    [i] Guayaquil: usando 'Fecha contable' (100% coincide con el mes {expected_month:02d}).")
+        elif trans_all_match:
+            selected_dates = trans_dates
+            print(
+                f"    [!] Guayaquil: 'Fecha contable' no coincide al 100% con el mes {expected_month:02d}; "
+                f"usando 'Fecha de transacción' (100% coincide)."
+            )
+        else:
+            # Neither full column matches 100%: prefer 'Fecha contable' per row,
+            # falling back to 'Fecha de transacción' when that row matches expected_month.
+            selected_dates = []
+            fallback_count = 0
+            for dt_c, dt_t in zip(contable_dates, trans_dates):
+                if dt_c is not None and dt_c.month == expected_month:
+                    selected_dates.append(dt_c)
+                elif dt_t is not None and dt_t.month == expected_month:
+                    selected_dates.append(dt_t)
+                    fallback_count += 1
+                else:
+                    selected_dates.append(dt_c)
+            print(
+                f"    [!] Guayaquil: ninguna columna completa coincide al 100% con el mes {expected_month:02d}; "
+                f"combinando 'Fecha contable' con respaldo en 'Fecha de transacción' ({fallback_count} filas)."
+            )
+
+    rows = []
+    seq = 1.0
+    for row_vals, date_obj in zip(data_rows, selected_dates):
         mov_name = str(row_vals[3]).strip().lower()
         if 'crédito' in mov_name or 'credito' in mov_name:
             doc_class = 'NC'
@@ -375,8 +442,6 @@ def process_guayaquil(src_sheet, datemode):
         sign = str(row_vals[13]).strip()
         mov_type = 'H' if sign == '+' else 'D'
         
-        # Use col 1 (Fecha de transacción) instead of col 2 (Fecha contable)
-        date_obj = parse_date(row_vals[1], datemode, 'guayaquil')
         val = clean_amount(row_vals[7])
         desc = str(row_vals[5]).strip()
         
@@ -549,11 +614,11 @@ def process_pacifico(src_sheet, datemode):
         acc_num = '7503911'
     acc_num = acc_num.replace('#', '')
 
-    # Dynamic header search
+    # Dynamic header search (supports both 'Fecha contable' and 'FechaContable')
     header_row_idx = 5
     for r in range(min(30, src_sheet.nrows)):
-        row_str = [str(x).lower() for x in src_sheet.row_values(r)]
-        if 'fecha contable' in row_str and 'nut' in row_str:
+        row_norm = [str(x).strip().lower().replace(' ', '') for x in src_sheet.row_values(r)]
+        if 'fechacontable' in row_norm and 'nut' in row_norm:
             header_row_idx = r
             break
             
@@ -564,7 +629,7 @@ def process_pacifico(src_sheet, datemode):
         if len(row_vals) < 11 or not str(row_vals[0]).strip():
             continue
             
-        if str(row_vals[0]).strip().lower() == 'fecha contable':
+        if str(row_vals[0]).strip().lower().replace(' ', '') == 'fechacontable':
             continue
             
         tipo = str(row_vals[3]).strip()
