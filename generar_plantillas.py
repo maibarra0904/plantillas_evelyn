@@ -450,53 +450,115 @@ def process_guayaquil(src_sheet, datemode):
     return rows
 
 def process_huancavilca(src_sheet, datemode):
-    # Dynamic account extraction
+    # Dynamic account extraction (supports masked text like 'XXXXXXXX0008' and numeric cells like 560000000008.0)
     acc_num = ''
     for r in range(min(15, src_sheet.nrows)):
         for c in range(src_sheet.ncols):
             val_str = str(src_sheet.cell_value(r, c)).strip().upper()
             if val_str == 'CUENTA:':
-                if c + 1 < src_sheet.ncols:
-                    next_val = str(src_sheet.cell_value(r, c + 1)).strip()
+                for c2 in range(c + 1, src_sheet.ncols):
+                    raw_acc = src_sheet.cell_value(r, c2)
+                    if str(raw_acc).strip() == '':
+                        continue
+                    if isinstance(raw_acc, (int, float)):
+                        next_val = str(int(raw_acc)) if float(raw_acc).is_integer() else str(raw_acc).strip()
+                    else:
+                        next_val = str(raw_acc).strip()
                     acc_num = next_val.replace('XXXXXXXX', '56000000')
+                    break
+                if acc_num:
                     break
         if acc_num:
             break
     if not acc_num:
         acc_num = '560000000008'
 
-    # Dynamic header search
-    header_row_idx = 15
-    for r in range(min(20, src_sheet.nrows)):
-        row_str = [str(x).lower() for x in src_sheet.row_values(r)]
-        if 'orden' in row_str and 'nro.' in row_str:
+    # Dynamic header search (supports both 'Nro.' + 'Doc' split columns and combined 'Nro.Doc')
+    header_row_idx = None
+    for r in range(min(25, src_sheet.nrows)):
+        row_str = [str(x).strip().lower() for x in src_sheet.row_values(r)]
+        if 'orden' in row_str and 'fecha' in row_str and any(
+            'nro' in x or 'dep' in x or 'retiro' in x for x in row_str
+        ):
             header_row_idx = r
             break
-    
+    if header_row_idx is None:
+        header_row_idx = 15
+
+    def _is_amount_cell(v):
+        if isinstance(v, (int, float)):
+            return True
+        s = str(v).replace('$', '').replace(' ', '').replace(',', '').replace('-', '').strip()
+        if not s:
+            return False
+        if s.count('.') > 1:
+            parts = s.split('.')
+            s = "".join(parts[:-1]) + "." + parts[-1]
+        try:
+            float(s)
+            return True
+        except ValueError:
+            return False
+
+    # Detect sheet-level column positions dynamically because some exports include a
+    # separate time column after Fecha (shifting N/D-N/C, Depósitos, Retiros by +1)
+    # while others omit it.
+    layout_votes = Counter()
+    for r in range(header_row_idx + 1, src_sheet.nrows):
+        row_vals = src_sheet.row_values(r)
+        if not row_vals or not str(row_vals[0]).strip():
+            continue
+        type_cols = [
+            i for i, v in enumerate(row_vals)
+            if str(v).strip().upper() in ('N/D', 'N/C')
+        ]
+        if len(type_cols) != 1:
+            continue
+        t_col = type_cols[0]
+        non_empty_after = [
+            i for i in range(t_col + 1, len(row_vals))
+            if str(row_vals[i]).strip() != ''
+        ]
+        if len(non_empty_after) >= 3:
+            c_dep, c_ret, c_saldo = non_empty_after[-3:]
+            if _is_amount_cell(row_vals[c_dep]) and _is_amount_cell(row_vals[c_ret]) and _is_amount_cell(row_vals[c_saldo]):
+                layout_votes[(t_col, c_dep, c_ret)] += 1
+
+    if layout_votes:
+        default_type_col, dep_col, ret_col = layout_votes.most_common(1)[0][0]
+    else:
+        default_type_col, dep_col, ret_col = 4, 7, 8
+
     rows = []
     seq = 1.0
     for r in range(header_row_idx + 1, src_sheet.nrows):
         row_vals = src_sheet.row_values(r)
-        if len(row_vals) < 10 or not str(row_vals[0]).strip():
+        if len(row_vals) <= max(dep_col, ret_col) or not str(row_vals[0]).strip():
             continue
-            
-        doc_type = str(row_vals[4]).strip()
+
+        row_type_col = default_type_col
+        for i, v in enumerate(row_vals):
+            if str(v).strip().upper() in ('N/D', 'N/C'):
+                row_type_col = i
+                break
+
+        doc_type = str(row_vals[row_type_col]).strip().upper()
         doc_class = 'ND' if doc_type == 'N/D' else 'NC'
         mov_type = 'D' if doc_type == 'N/D' else 'H'
-        
+
         date_obj = parse_date(row_vals[1], datemode, 'huancavilca')
-        
+
         if doc_class == 'ND':
-            val = clean_amount(row_vals[8]) # Retiros
+            val = clean_amount(row_vals[ret_col]) # Retiros
         else:
-            val = clean_amount(row_vals[7]) # Depósitos
-            
+            val = clean_amount(row_vals[dep_col]) # Depósitos
+
         # Skip rows with zero value
         if val == 0.0:
             continue
-            
-        desc = str(row_vals[5]).strip()
-        
+
+        desc = str(row_vals[row_type_col + 1]).strip()
+
         rows.append([acc_num, doc_class, seq, date_obj, val, mov_type, desc])
         seq += 1.0
     return rows
